@@ -256,6 +256,7 @@ static int direct_reclaim_threshold_ms;
 static int swap_compression_ratio;
 static int swap_compression_ratio_div;
 static bool relaxed_available_memory;
+static int reclaim_guard_kb;
 static int lowmem_min_oom_score;
 static struct psi_threshold psi_thresholds[VMPRESS_LEVEL_COUNT] = {
     { PSI_SOME, 70 },    /* 70ms out of 1sec for partial stall */
@@ -487,6 +488,7 @@ enum meminfo_field {
     MI_ION_HELP_POOL,
     MI_CMA_FREE,
     MI_DIRTY,
+    MI_AVAILABLE,
     MI_FIELD_COUNT
 };
 
@@ -512,6 +514,7 @@ static const char* const meminfo_field_names[MI_FIELD_COUNT] = {
     "ION_heap_pool:",
     "CmaFree:",
     "Dirty:",
+    "MemAvailable:",
 };
 // clang-format on
 
@@ -537,6 +540,7 @@ union meminfo {
         int64_t ion_heap_pool;
         int64_t cma_free;
         int64_t dirty;
+        int64_t available;
         /* fields below are calculated rather than read from the file */
         int64_t total_gpu_kb;
         int64_t easy_available;
@@ -3902,6 +3906,7 @@ static void __mp_event_psi(enum event_source source, union psi_event_data data,
     long since_thrashing_reset_ms;
     int64_t workingset_refault_file;
     bool critical_stall = false;
+    bool have_mem_psi = false;
     int64_t pgskip_deltas[VS_PGSKIP_LAST_ZONE - VS_PGSKIP_FIRST_ZONE + 1] = {0};
     struct zoneinfo zi;
     PerEventKillStateGuard per_event_kill_state_guard;
@@ -4203,7 +4208,8 @@ update_watermarks:
         last_event_upgraded = true;
     }
 
-    if (!psi_parse_mem(&psi_data)) {
+    have_mem_psi = psi_parse_mem(&psi_data) == 0;
+    if (have_mem_psi) {
         critical_stall = psi_data.mem_stats[PSI_FULL].avg10 > (float)stall_limit_critical;
     }
     /*
@@ -4341,10 +4347,6 @@ update_watermarks:
             /* File cache is big enough, stop checking */
             check_filecache = false;
         }
-    } else if (reclaim == DIRECT_RECLAIM && wmark <= WMARK_HIGH) {
-        kill_reason = DIRECT_RECL_AND_LOW_MEM;
-        strlcpy(kill_desc, "device is in direct reclaim and low on memory", sizeof(kill_desc));
-        min_score_adj = PERCEPTIBLE_APP_ADJ;
     } else if (in_compaction && wmark <= WMARK_HIGH) {
         kill_reason = COMPACTION;
         strlcpy(kill_desc, "device is in compaction and low on memory", sizeof(kill_desc));
@@ -4359,6 +4361,20 @@ update_watermarks:
         snprintf(kill_desc, sizeof(kill_desc), "%s watermark is breached",
             wmark < WMARK_LOW ? "min" : "low");
         min_score_adj = lowmem_min_oom_score;
+    }
+
+    // A burst of allocations can drain free pages while kswapd still has
+    // ample clean inactive file pages. Defer watermark-only kills in that
+    // case. Do not mask emergency stalls, reclaim throttling or swap stress.
+    if (reclaim_guard_kb > 0 && have_mem_psi && !critical_stall &&
+        level != VMPRESS_LEVEL_SUPER_CRITICAL && wmark != WMARK_MIN &&
+        !swap_is_low && reclaim != DIRECT_RECLAIM_THROTTLE &&
+        psi_data.mem_stats[PSI_FULL].avg10 < 5.0f && thrashing == 0 &&
+        (kill_reason == CRITICAL_KILL || kill_reason == PRESSURE_AFTER_KILL ||
+         kill_reason == LOW_MEM || kill_reason == COMPACTION) &&
+        (mi.field.available - mi.field.cma_free) * page_k >= reclaim_guard_kb &&
+        (mi.field.inactive_file - mi.field.dirty) * page_k >= reclaim_guard_kb / 2) {
+        kill_reason = NONE;
     }
 
     if (use_harden_limit && kill_reason != NONE) {
@@ -5361,6 +5377,12 @@ static void update_perf_props() {
             perf_get_prop("ro.lmk.nstrat_wmark_boost_factor", default_value).value,
             PROPERTY_VALUE_MAX);
         wmark_boost_factor = strtod(property, NULL);
+        // Bound both the initial watermark and later boosts after critical events.
+        // Leave the unboosted kernel watermarks and emergency reclaim paths intact.
+        const int boost_cap = property_get_int32("ro.lmk.wmark_boost_cap", 0);
+        if (boost_cap > 0) {
+            wmark_boost_factor = std::min(wmark_boost_factor, boost_cap);
+        }
         wbf_effective = wmark_boost_factor;
 
         snprintf(default_value, PROPERTY_VALUE_MAX, "%f", cache_percent);
@@ -5435,6 +5457,7 @@ static bool update_props() {
             GET_LMK_PROPERTY(int64, "swap_compression_ratio", DEF_SWAP_COMP_RATIO);
     swap_compression_ratio_div =
             GET_LMK_PROPERTY(int64, "swap_compression_ratio_div", DEF_SWAP_COMP_RATIO_DIV);
+    reclaim_guard_kb = property_get_int32("ro.lmk.reclaim_guard_kb", 0);
     relaxed_available_memory = GET_LMK_PROPERTY(bool, "relaxed_available_memory", false);
     lowmem_min_oom_score =
             std::max(PERCEPTIBLE_APP_ADJ + 1,
